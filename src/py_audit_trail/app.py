@@ -7,7 +7,7 @@ import logging
 import time
 import uuid
 
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, Query, Request
 from starlette.middleware.base import BaseHTTPMiddleware
 
 from .store import AuditStore, make_diff, redact
@@ -27,7 +27,13 @@ class AuditMiddleware(BaseHTTPMiddleware):
 
     async def dispatch(self, request, call_next):
         started = time.perf_counter()
-        request_id = request.headers.get("x-request-id") or uuid.uuid4().hex
+        raw_req_id = (
+            (request.headers.get("x-request-id") or "")
+            .replace("\r", "")
+            .replace("\n", "")
+            .strip()[:128]
+        )
+        request_id = raw_req_id or uuid.uuid4().hex
         actor = request.headers.get(self.actor_header) or "anonymous"
         ip = request.client.host if request.client else None
         before = getattr(request.state, "audit_before", {})
@@ -76,7 +82,11 @@ def create_app(store=None):
         return {"status": "ok"}
 
     @app.get("/audit")
-    async def audit(actor: str | None = None, action: str | None = None, limit: int = 50):
+    async def audit(
+        actor: str | None = None,
+        action: str | None = None,
+        limit: int = Query(default=50, ge=1, le=1000),
+    ):
         return {"events": store.query(actor=actor, action=action, limit=limit)}
 
     @app.post("/items")

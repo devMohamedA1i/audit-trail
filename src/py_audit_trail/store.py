@@ -7,6 +7,7 @@ import json
 import sqlite3
 import threading
 import time
+from contextlib import contextmanager
 from pathlib import Path
 
 SCHEMA = """
@@ -24,14 +25,32 @@ CREATE TABLE IF NOT EXISTS audit_events (
     metadata TEXT NOT NULL DEFAULT '{}'
 )
 """
-SENSITIVE = {"password", "secret", "token", "api_key", "authorization", "card_number"}
+SENSITIVE = {
+    "password",
+    "passwd",
+    "secret",
+    "token",
+    "api_key",
+    "apikey",
+    "authorization",
+    "cookie",
+    "private_key",
+    "card_number",
+    "cvv",
+    "ssn",
+}
+
+
+def _is_sensitive_key(key) -> bool:
+    normalized = str(key).lower().replace("-", "_")
+    return normalized in SENSITIVE or any(term in normalized for term in SENSITIVE)
 
 
 def redact(obj):
     if isinstance(obj, dict):
         result = {}
         for key, value in obj.items():
-            if key.lower() in SENSITIVE:
+            if _is_sensitive_key(key):
                 if isinstance(value, dict) and set(value) == {"before", "after"}:
                     result[key] = {
                         side: ("[REDACTED]" if side_value is not None else None)
@@ -68,19 +87,23 @@ class AuditStore:
         if self.path == ":memory:":
             self._memory = sqlite3.connect(self.path, check_same_thread=False)
             self._memory.row_factory = sqlite3.Row
-        conn = self._conn()
-        conn.execute(SCHEMA)
-        conn.commit()
-        if self._memory is None:
-            conn.close()
+        with self._connection() as conn:
+            conn.execute(SCHEMA)
 
-    def _conn(self):
+    @contextmanager
+    def _connection(self):
         if self._memory is not None:
-            return self._memory
+            with self._memory:
+                yield self._memory
+            return
         Path(self.path).parent.mkdir(parents=True, exist_ok=True)
         conn = sqlite3.connect(self.path)
         conn.row_factory = sqlite3.Row
-        return conn
+        try:
+            with conn:
+                yield conn
+        finally:
+            conn.close()
 
     def record(
         self,
@@ -95,13 +118,12 @@ class AuditStore:
         metadata=None,
     ):
         now = time.time()
-        with self._lock, self._conn() as conn:
+        with self._lock, self._connection() as conn:
             cur = conn.execute(
                 "INSERT INTO audit_events("
                 "created_at,actor,action,resource,request_id,ip_address,"
                 "status_code,duration_ms,diff,metadata"
-                ") "
-                "VALUES(?,?,?,?,?,?,?,?,?,?)",
+                ") VALUES(?,?,?,?,?,?,?,?,?,?)",
                 (
                     now,
                     actor,
@@ -118,6 +140,7 @@ class AuditStore:
             return cur.lastrowid
 
     def query(self, actor=None, action=None, resource=None, limit=50):
+        safe_limit = max(1, min(int(limit), 1000))
         clauses = []
         params = []
         if actor:
@@ -133,8 +156,8 @@ class AuditStore:
         if clauses:
             sql += " WHERE " + " AND ".join(clauses)
         sql += " ORDER BY id DESC LIMIT ?"
-        params.append(int(limit))
-        with self._conn() as conn:
+        params.append(safe_limit)
+        with self._lock, self._connection() as conn:
             rows = conn.execute(sql, params).fetchall()
         events = []
         for row in rows:
